@@ -1,4 +1,5 @@
-from typing import TypeAlias
+from contextlib import suppress
+from typing import NamedTuple, TypeAlias
 
 from absl import logging
 from prometheus_client import Gauge, Summary
@@ -46,19 +47,20 @@ NVR_STORAGE_INFO = Gauge(
     ["nvr", "slot", "model", "size", "healthy"],
 )
 
+
+class _CameraInfo(NamedTuple):
+    id: str
+    mac: str
+    ip: str
+    type: str
+    name: str
+    hardware_revision: str
+    firmware: str
+    build: str
+
+
 CAMERA_INFO = Gauge(
-    PREFIX + "camera_info",
-    "General camera information",
-    [
-        "id",
-        "mac",
-        "ip",
-        "type",
-        "name",
-        "hardware_revision",
-        "firmware",
-        "build",
-    ],
+    PREFIX + "camera_info", "General camera information", _CameraInfo._fields
 )
 CAMERA_CONNECTED = Gauge(
     PREFIX + "camera_connected", "Is the camera connected", ["name", "id"]
@@ -87,6 +89,32 @@ CAMERA_CONNECTION_TX = Gauge(
     "Total bytes transmitted",
     ["name", "id"],
 )
+
+
+def _remove_stale_camera_metrics(current: dict[str, _CameraInfo]) -> None:
+    # Each camera has an info sample, even when optional gauges are missing.
+    for metric in CAMERA_INFO.collect():
+        for sample in metric.samples:
+            previous = _CameraInfo(**sample.labels)
+            camera = current.get(previous.id)
+            if camera == previous:
+                continue
+            CAMERA_INFO.remove(*previous)
+            if camera is not None and camera.name == previous.name:
+                continue
+
+            for gauge in (
+                CAMERA_CONNECTED,
+                CAMERA_UP_TIMESTAMP,
+                CAMERA_CONNECTED_TIMESTAMP,
+                CAMERA_SEEN_TIMESTAMP,
+                CAMERA_CONNECTION_SPEED,
+                CAMERA_CONNECTION_RX,
+                CAMERA_CONNECTION_TX,
+            ):
+                # Older prometheus-client versions raise for absent optional labels.
+                with suppress(KeyError):
+                    gauge.remove(previous.name, previous.id)
 
 
 @REQUEST_TIME.time()
@@ -141,19 +169,21 @@ def extract_metrics(response: Bootstrap) -> None:
             )
 
     # Camera info metrics
+    current: dict[str, _CameraInfo] = {}
     for camera in response.cameras.values():
         id = camera.id
         name = camera.name or "Unknown"
-        CAMERA_INFO.labels(
+        current[id] = _CameraInfo(
             id=id,
             mac=camera.mac,
-            ip=camera.host,
+            ip=str(camera.host),
             type=camera.type,
             name=name,
-            hardware_revision=camera.hardware_revision,
-            firmware=camera.firmware_version,
-            build=camera.firmware_build,
-        ).set(1)
+            hardware_revision=str(camera.hardware_revision),
+            firmware=str(camera.firmware_version),
+            build=str(camera.firmware_build),
+        )
+        CAMERA_INFO.labels(*current[id]).set(1)
 
         connected = 1 if camera.state == "CONNECTED" else 0
         CAMERA_CONNECTED.labels(name, id).set(connected)
@@ -179,3 +209,5 @@ def extract_metrics(response: Bootstrap) -> None:
                 CAMERA_CONNECTION_RX.labels(name, id).set(camera.stats.rx_bytes)
             if camera.stats.tx_bytes:
                 CAMERA_CONNECTION_TX.labels(name, id).set(camera.stats.tx_bytes)
+
+    _remove_stale_camera_metrics(current)
